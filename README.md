@@ -34,7 +34,7 @@ Please consider [sponsoring my work](https://github.com/sponsors/seanthegeek) if
   - Key type and size checks (RSA and Ed25519), revoked keys, and testing mode
   - Shows the CNAME target when an email service provider hosts the key
   - Separate DKIM2 readiness notes, based on the DKIM2 Internet-Drafts
-    (ML-DSA-44 keys, deprecated tags, the `v=DKIM1` prefix, RSA exponent)
+    (ML-DSA-44 keys, deprecated tags, RSA exponent)
 - MX records
   - Preference
   - IPv4 and IPv6 addresses

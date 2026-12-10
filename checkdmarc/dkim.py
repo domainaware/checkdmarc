@@ -78,7 +78,7 @@ DKIM_ED25519_KEY_BYTES = 32
 DKIM2_DNS_DRAFT = "draft-ietf-dkim-dkim2-dns-03"
 DKIM2_SPEC_DRAFT = "draft-ietf-dkim-dkim2-spec-09"
 
-# draft-ietf-dkim-dkim2-dns-03 section 3.6.1: an ML-DSA-44 key is the raw
+# draft-ietf-dkim-dkim2-dns-03 section 4.2: an ML-DSA-44 key is the raw
 # 1312-byte public key, with no SubjectPublicKeyInfo wrapper
 DKIM_MLDSA44_KEY_BYTES = 1312
 
@@ -86,7 +86,7 @@ DKIM_MLDSA44_KEY_BYTES = 1312
 # 65537 for DKIM2
 DKIM2_RSA_PUBLIC_EXPONENT = 65537
 
-# draft-ietf-dkim-dkim2-dns-03 section 6 deprecates these tags, and DKIM2
+# draft-ietf-dkim-dkim2-dns-03 section 4 deprecates these tags, and DKIM2
 # verifiers ignore them
 DKIM2_DEPRECATED_TAGS = ("h", "n", "s", "t")
 
@@ -318,7 +318,7 @@ def query_dkim_record(
     except dns.exception.DNSException as error:
         raise DKIMRecordNotFound(f"Could not look up {target}: {error}")
 
-    # RFC 6376 section 3.6.1 and draft-ietf-dkim-dkim2-dns-03 section 3.6.2.2:
+    # RFC 6376 section 3.6.1 and draft-ietf-dkim-dkim2-dns-03 section 3:
     # records whose v= tag is not "DKIM1" are discarded before counting
     ignored = [r for r in records if _has_other_version(r)]
     records = [r for r in records if not _has_other_version(r)]
@@ -577,25 +577,25 @@ def parse_dkim_record(
             )
         key_size = DKIM_ED25519_KEY_BYTES * 8
     elif key_type == "mldsa44":
-        # draft-ietf-dkim-dkim2-dns-03 sections 3.6.1 and 8: the p= value is
+        # draft-ietf-dkim-dkim2-dns-03 sections 4.2 and 4.3: the p= value is
         # the raw 1312-byte ML-DSA-44 key, and any other length is malformed
         if len(key_bytes) != DKIM_MLDSA44_KEY_BYTES:
             raise UnusableDKIMKey(
                 f"The ML-DSA-44 public key is {len(key_bytes)} bytes long; "
                 f"it must be {DKIM_MLDSA44_KEY_BYTES} bytes "
-                f"({DKIM2_DNS_DRAFT} section 3.6.1)."
+                f"({DKIM2_DNS_DRAFT} section 4.3)."
             )
         # ML-DSA keys are not described by a bit length the way RSA keys
         # are, so report the public key size in bits for consistency
         key_size = DKIM_MLDSA44_KEY_BYTES * 8
         warnings.append(
             "mldsa44 keys are defined only for DKIM2, so DKIM1 verifiers "
-            f"cannot use this key ({DKIM2_DNS_DRAFT} section 3.6.1)."
+            f"cannot use this key ({DKIM2_DNS_DRAFT} section 4.2)."
         )
     else:
         # RFC 6376 section 3.6.1 describes an ASN.1 DER RSAPublicKey, but
         # signers widely publish the SubjectPublicKeyInfo form instead and
-        # receivers accept both (draft-ietf-dkim-dkim2-dns-03 section 6
+        # receivers accept both (draft-ietf-dkim-dkim2-dns-03 sections 4.2 and 6
         # makes both forms explicit, resolving RFC 6376 errata 3017, 6674,
         # and 7001)
         try:
@@ -633,24 +633,13 @@ def parse_dkim_record(
                 f"{DKIM2_RSA_PUBLIC_EXPONENT} ({DKIM2_SPEC_DRAFT} section 3.2)."
             )
 
-    if order[0] != "v":
-        # The drafts disagree here. draft-ietf-dkim-dkim2-dns-03 section
-        # 3.6.1 keeps v= optional, but draft-ietf-dkim-dkim2-spec-09 section
-        # 3.7 says key records not beginning with "v=DKIM1" are ignored.
-        # Starting with v=DKIM1 satisfies both.
-        dkim2_warnings.append(
-            'The record does not begin with "v=DKIM1". '
-            f"{DKIM2_SPEC_DRAFT} section 3.7 says DKIM2 verifiers ignore "
-            f"such records, although {DKIM2_DNS_DRAFT} section 3.6.1 keeps "
-            'v= optional. Add "v=DKIM1;" to the start of the record.'
-        )
     deprecated = [name for name in order if name in DKIM2_DEPRECATED_TAGS]
     if len(deprecated) > 0:
         listed = ", ".join(f"{name}=" for name in deprecated)
         note = (
             f"The {listed} tag{'s are' if len(deprecated) > 1 else ' is'} "
             f"deprecated and ignored by DKIM2 verifiers ({DKIM2_DNS_DRAFT} "
-            "section 6)."
+            "section 4)."
         )
         if testing:
             note += (

@@ -289,14 +289,13 @@ class TestDKIM2Assessment(unittest.TestCase):
         result = parse_dkim_record(f"v=DKIM1; k=rsa; p={RSA_2048}")
         self.assertEqual(result["dkim2"], {"usable": True, "warnings": []})
 
-    def testMissingVersionWarns(self):
-        """The two drafts disagree on records without v=, so warn"""
+    def testMissingVersionIsFine(self):
+        """A record without v= is processed as v=DKIM1 by both DKIM1 (RFC
+        6376 s3.6.1) and DKIM2 (draft-ietf-dkim-dkim2-dns-03 s4.1), so it
+        gets no warning from either"""
         result = parse_dkim_record(f"k=rsa; p={RSA_2048}")
-        self.assertTrue(result["dkim2"]["usable"])
-        self.assertEqual(len(result["dkim2"]["warnings"]), 1)
-        self.assertIn('does not begin with "v=DKIM1"', result["dkim2"]["warnings"][0])
-        # The DKIM1 result is unaffected, because v= is optional there
         self.assertEqual(result["warnings"], [])
+        self.assertEqual(result["dkim2"], {"usable": True, "warnings": []})
 
     def testDeprecatedTags(self):
         result = parse_dkim_record(f"v=DKIM1; h=sha256; n=hi; s=email; p={RSA_2048}")
@@ -305,7 +304,7 @@ class TestDKIM2Assessment(unittest.TestCase):
             [
                 (
                     "The h=, n=, s= tags are deprecated and ignored by DKIM2 "
-                    "verifiers (draft-ietf-dkim-dkim2-dns-03 section 6)."
+                    "verifiers (draft-ietf-dkim-dkim2-dns-03 section 4)."
                 )
             ],
         )
