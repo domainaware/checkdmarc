@@ -167,6 +167,35 @@ class TestCLI(unittest.TestCase):
         kwargs = mock_check.call_args.kwargs
         self.assertEqual(kwargs["nameservers"], ["1.1.1.1", "8.8.8.8"])
 
+    def testDkimSelectorsDefaultToNone(self):
+        """DKIM is not checked unless selectors are given"""
+        mock_check = _run_cli(["example.com"])
+        self.assertIsNone(mock_check.call_args.kwargs["dkim_selectors"])
+
+    def testDkimSelectorsForwarded(self):
+        """-s takes one or more DKIM selectors"""
+        mock_check = _run_cli(["-s", "google", "s1", "--", "example.com"])
+        kwargs = mock_check.call_args.kwargs
+        self.assertEqual(kwargs["dkim_selectors"], ["google", "s1"])
+
+    def testDkimSelectorAliasesAccumulate(self):
+        """--dkim, --dkim-selector, and --dkim-selectors are aliases for -s,
+        and repeating the flag adds selectors instead of replacing them"""
+        mock_check = _run_cli(
+            [
+                "example.com",
+                "--dkim",
+                "google",
+                "--dkim-selector",
+                "s1",
+                "--dkim-selectors",
+                "k1",
+            ]
+        )
+        kwargs = mock_check.call_args.kwargs
+        self.assertEqual(kwargs["dkim_selectors"], ["google", "s1", "k1"])
+        self.assertEqual(mock_check.call_args.args[0], ["example.com"])
+
     def testDebugFlagEnablesDebugLogging(self):
         """--debug raises the root logger to DEBUG"""
         import logging
