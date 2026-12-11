@@ -23,6 +23,7 @@ from checkdmarc._constants import (
     RECOMMENDED_DNS_NAMESERVERS as RECOMMENDED_DNS_NAMESERVERS,
 )
 from checkdmarc.bimi import BIMICheckResult, check_bimi
+from checkdmarc.dkim import DKIMResult, check_dkim
 from checkdmarc.dmarc import DMARCErrorResults, DMARCResults, check_dmarc
 from checkdmarc.dnssec import check_dnssec
 from checkdmarc.dnssec import test_dnssec as test_dnssec
@@ -74,6 +75,7 @@ class _DomainCheckResultOptional(TypedDict, total=False):
     """Optional fields for DomainCheckResult"""
 
     bimi: BIMICheckResult
+    dkim: list[DKIMResult]
 
 
 class DomainCheckResult(_DomainCheckResultOptional):
@@ -100,6 +102,7 @@ def check_domains(
     check_mx_tls: bool = False,
     skip_tls: bool | None = None,
     bimi_selector: str = "default",
+    dkim_selectors: Sequence[str] | None = None,
     include_tag_descriptions: bool = False,
     nameservers: Sequence[str | Nameserver] | None = None,
     resolver: dns.resolver.Resolver | None = None,
@@ -109,8 +112,8 @@ def check_domains(
 ) -> DomainCheckResult | list[DomainCheckResult]:
     """
     Check the given domains for email security records (SPF, DMARC, MX/STARTTLS,
-    DNSSEC, SOA, NS, MTA-STS, SMTP TLS Reporting, and BIMI), parse them, and
-    return the results
+    DNSSEC, SOA, NS, MTA-STS, SMTP TLS Reporting, BIMI, and optionally DKIM),
+    parse them, and return the results
 
     Args:
         domains (list): A list of domains to check
@@ -122,6 +125,9 @@ def check_domains(
         skip_tls (bool): Deprecated, no effect — TLS testing is opt-in via
                          ``check_mx_tls``
         bimi_selector (str): The BIMI selector to test
+        dkim_selectors (list): DKIM selectors to check on each domain. DKIM
+                               selectors cannot be discovered from DNS, so
+                               DKIM is only checked when they are given.
         include_tag_descriptions (bool): Include descriptions of
                                                tags and/or tag values in the
                                                results
@@ -152,6 +158,8 @@ def check_domains(
        - ``smtp_tls_reporting`` - SMTP TLS reporting configuration
        - ``mta_sts`` - MTA-STS policy validation results
        - ``bimi`` - BIMI record validation results (optional, only if bimi_selector is not None)
+       - ``dkim`` - A list of DKIM key record results, one per selector
+         (optional, only if dkim_selectors is given)
     """
     if skip_tls is not None:
         _warnings.warn(
@@ -254,6 +262,16 @@ def check_domains(
                 domain,
                 selector=bimi_selector,
                 parsed_dmarc_record=domain_results["dmarc"],
+                include_tag_descriptions=include_tag_descriptions,
+                nameservers=nameservers,
+                resolver=resolver,
+                timeout=timeout,
+                retries=retries,
+            )
+        if dkim_selectors:
+            domain_results["dkim"] = check_dkim(
+                domain,
+                dkim_selectors,
                 include_tag_descriptions=include_tag_descriptions,
                 nameservers=nameservers,
                 resolver=resolver,
@@ -399,6 +417,42 @@ def results_to_csv_rows(
                         row["bimi_l"] = _bimi["tags"]["l"]["value"]
                     if "a" in _bimi["tags"]:
                         row["bimi_a"] = _bimi["tags"]["a"]["value"]
+        if "dkim" in result:
+            # One row per domain, so each DKIM column lists one entry per
+            # selector as "selector: value", joined with "|" like the other
+            # multi-value columns
+            _dkim = result["dkim"]
+            row["dkim_selectors"] = "|".join(d["selector"] for d in _dkim)
+            row["dkim_valid"] = all(d["valid"] for d in _dkim)
+            row["dkim_key_types"] = "|".join(
+                f"{d['selector']}: {d['key_type']}" for d in _dkim if d["valid"]
+            )
+            row["dkim_key_sizes"] = "|".join(
+                f"{d['selector']}: {d['key_size']}" for d in _dkim if d["valid"]
+            )
+            row["dkim_testing"] = "|".join(
+                d["selector"] for d in _dkim if d["valid"] and d["testing"]
+            )
+            row["dkim_cnames"] = "|".join(
+                f"{d['selector']}: {d['cname']}" for d in _dkim if d["cname"]
+            )
+            row["dkim_errors"] = "|".join(
+                f"{d['selector']}: {d['error']}" for d in _dkim if not d["valid"]
+            )
+            row["dkim2_usable"] = "|".join(
+                f"{d['selector']}: {d['dkim2']['usable']}" for d in _dkim if d["valid"]
+            )
+            row["dkim2_warnings"] = "|".join(
+                f"{d['selector']}: {warning}"
+                for d in _dkim
+                if d["valid"]
+                for warning in d["dkim2"]["warnings"]
+            )
+            row["dkim_warnings"] = "|".join(
+                f"{d['selector']}: {warning}"
+                for d in _dkim
+                for warning in d["warnings"]
+            )
         row["mx"] = "|".join(
             [f"{r['preference']}, {r['hostname']}" for r in mx["hosts"]]
         )
@@ -521,6 +575,16 @@ def results_to_csv(
         "bimi_selector",
         "bimi_error",
         "bimi_warnings",
+        "dkim_selectors",
+        "dkim_valid",
+        "dkim_key_types",
+        "dkim_key_sizes",
+        "dkim_testing",
+        "dkim_cnames",
+        "dkim_errors",
+        "dkim_warnings",
+        "dkim2_usable",
+        "dkim2_warnings",
         "smtp_tls_reporting_error",
         "smtp_tls_reporting_warnings",
     ]

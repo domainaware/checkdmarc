@@ -136,7 +136,9 @@ class Test(unittest.TestCase):
             self.assertIn("error", result)
 
 
-def _full_result(domain="example.com", *, with_bimi=False, with_errors=False):
+def _full_result(
+    domain="example.com", *, with_bimi=False, with_errors=False, with_dkim=False
+):
     """Build a richly-populated DomainCheckResult covering CSV row branches."""
     result = {
         "domain": domain,
@@ -206,6 +208,41 @@ def _full_result(domain="example.com", *, with_bimi=False, with_errors=False):
                 "a": {"value": "https://example.com/cert.pem"},
             },
         }
+    if with_dkim:
+        result["dkim"] = [
+            {
+                "selector": "google",
+                "valid": True,
+                "record": "v=DKIM1; p=KEY",
+                "cname": None,
+                "tags": {},
+                "key_type": "rsa",
+                "key_size": 1024,
+                "testing": True,
+                "warnings": ["small key", "testing mode"],
+                "dkim2": {"usable": True, "warnings": ["t= ignored"]},
+            },
+            {
+                "selector": "s1",
+                "valid": True,
+                "record": "v=DKIM1; k=ed25519; p=KEY",
+                "cname": "s1.domainkey.esp.example.net",
+                "tags": {},
+                "key_type": "ed25519",
+                "key_size": 256,
+                "testing": False,
+                "warnings": [],
+                "dkim2": {"usable": False, "warnings": ["bad exponent"]},
+            },
+            {
+                "selector": "old",
+                "valid": False,
+                "error": "revoked",
+                "record": "v=DKIM1; p=",
+                "cname": None,
+                "warnings": [],
+            },
+        ]
     if with_errors:
         result["ns"] = {"hostnames": [], "error": "DNS error"}
         result["mx"] = {"hosts": [], "error": "no MX"}
@@ -384,6 +421,56 @@ class TestResultsToCsvRowsBranches(unittest.TestCase):
 
 
 class TestResultsToCsv(unittest.TestCase):
+    def testDkimCsvColumns(self):
+        """Each DKIM column lists one "selector: value" entry per selector"""
+        row = checkdmarc.results_to_csv_rows(
+            cast(checkdmarc.DomainCheckResult, _full_result(with_dkim=True))
+        )[0]
+        self.assertEqual(row["dkim_selectors"], "google|s1|old")
+        self.assertFalse(row["dkim_valid"])
+        self.assertEqual(row["dkim_key_types"], "google: rsa|s1: ed25519")
+        self.assertEqual(row["dkim_key_sizes"], "google: 1024|s1: 256")
+        self.assertEqual(row["dkim_testing"], "google")
+        self.assertEqual(row["dkim_cnames"], "s1: s1.domainkey.esp.example.net")
+        self.assertEqual(row["dkim_errors"], "old: revoked")
+        self.assertEqual(row["dkim_warnings"], "google: small key|google: testing mode")
+
+    def testDkimCsvAllValid(self):
+        result = _full_result(with_dkim=True)
+        result["dkim"] = result["dkim"][:2]
+        row = checkdmarc.results_to_csv_rows(
+            cast(checkdmarc.DomainCheckResult, result)
+        )[0]
+        self.assertTrue(row["dkim_valid"])
+        self.assertEqual(row["dkim_errors"], "")
+
+    def testNoDkimColumnsWithoutSelectors(self):
+        row = checkdmarc.results_to_csv_rows(
+            cast(checkdmarc.DomainCheckResult, _full_result())
+        )[0]
+        self.assertNotIn("dkim_selectors", row)
+
+    def testDkimCsvHeaderAndValues(self):
+        """The DKIM columns are in the CSV header and filled in the row"""
+        import csv
+        import io
+
+        csv_text = checkdmarc.results_to_csv(
+            cast(checkdmarc.DomainCheckResult, _full_result(with_dkim=True))
+        )
+        rows = list(csv.DictReader(io.StringIO(csv_text)))
+        self.assertEqual(rows[0]["dkim_selectors"], "google|s1|old")
+        self.assertEqual(rows[0]["dkim_valid"], "False")
+        self.assertEqual(rows[0]["dkim2_usable"], "google: True|s1: False")
+
+    def testDkimInJson(self):
+        output = json.loads(
+            checkdmarc.results_to_json(
+                cast(checkdmarc.DomainCheckResult, _full_result(with_dkim=True))
+            )
+        )
+        self.assertEqual(output["dkim"][1]["key_type"], "ed25519")
+
     def testCsvHeaderAndRow(self):
         csv_text = checkdmarc.results_to_csv(
             cast(checkdmarc.DomainCheckResult, _full_result())
@@ -456,6 +543,52 @@ class TestCheckDomainsBranches(unittest.TestCase):
                 checkdmarc.check_domains(["a.example", "b.example"], wait=0.1)
         # Sleep is called once per domain when wait > 0
         self.assertEqual(mock_sleep.call_count, 2)
+
+    def testDkimSkippedWithoutSelectors(self):
+        """No dkim key in the result unless selectors are given"""
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            self._patch_checks(stack)
+            mock_dkim = stack.enter_context(patch("checkdmarc.check_dkim"))
+            result = cast(Any, checkdmarc.check_domains(["example.com"]))
+        self.assertNotIn("dkim", result)
+        mock_dkim.assert_not_called()
+
+    def testDkimSelectorsReachDnsLookup(self):
+        """dkim_selectors flows from check_domains to the DKIM lookup, and
+        the parsed result lands under the dkim key"""
+        import base64
+        from contextlib import ExitStack
+
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+
+        raw = (
+            ed25519.Ed25519PrivateKey.generate()
+            .public_key()
+            .public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        )
+        record = f"v=DKIM1; k=ed25519; p={base64.b64encode(raw).decode()}"
+
+        def fake_query_dns(name, record_type, **kwargs):
+            if (name, record_type) == ("s1._domainkey.example.com", "TXT"):
+                return [record]
+            raise dns.resolver.NXDOMAIN()
+
+        with ExitStack() as stack:
+            self._patch_checks(stack)
+            stack.enter_context(patch("checkdmarc.dkim.query_dns", new=fake_query_dns))
+            result = cast(
+                Any,
+                checkdmarc.check_domains(
+                    ["example.com"], dkim_selectors=["s1", "missing"]
+                ),
+            )
+        self.assertEqual([d["selector"] for d in result["dkim"]], ["s1", "missing"])
+        self.assertTrue(result["dkim"][0]["valid"])
+        self.assertEqual(result["dkim"][0]["key_type"], "ed25519")
+        self.assertFalse(result["dkim"][1]["valid"])
 
 
 class TestCheckDomainsInputFiltering(unittest.TestCase):

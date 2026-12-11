@@ -3,8 +3,8 @@
 ```text
 usage: checkdmarc [-h] [-p] [--ns NS [NS ...]] [--mx MX [MX ...]] [-d] [-f FORMAT]
                   [-o OUTPUT [OUTPUT ...]] [-n NAMESERVER [NAMESERVER ...]] [-t TIMEOUT]
-                  [--retries RETRIES] [-b BIMI_SELECTOR] [-v] [-w WAIT] [--check-mx-tls]
-                  [--skip-tls] [--debug]
+                  [--retries RETRIES] [-b BIMI_SELECTOR] [-s SELECTOR [SELECTOR ...]]
+                  [-v] [-w WAIT] [--check-mx-tls] [--skip-tls] [--debug]
                   domain [domain ...]
 
 Validates and parses email-related DNS records
@@ -38,6 +38,9 @@ options:
                         (default 0)
   -b BIMI_SELECTOR, --bimi-selector BIMI_SELECTOR
                         the BIMI selector to use (default "default")
+  -s, --dkim, --dkim-selector, --dkim-selectors SELECTOR [SELECTOR ...]
+                        one or more DKIM selectors to check on each domain (DKIM is
+                        not checked unless selectors are given)
   -v, --version         show program's version number and exit
   -w WAIT, --wait WAIT  number of seconds to wait between checking domains (default 0.0)
   --check-mx-tls        test MX hosts for STARTTLS and TLS support
@@ -45,6 +48,33 @@ options:
                         is given
   --debug               enable debugging output
 ```
+
+## Checking DKIM
+
+DKIM selectors can't be discovered from DNS, so DKIM is only checked for the
+selectors you name with `-s` (or `--dkim`). Each selector is looked up at
+`selector._domainkey.domain` on every domain being checked.
+
+```bash
+checkdmarc example.com -s google s1
+```
+
+Because `-s` takes several values, put the domains first, or end the
+selector list with `--`:
+
+```bash
+checkdmarc -s google s1 -- example.com
+```
+
+JSON output gets a `dkim` list with one entry per selector. CSV output gets
+`dkim_*` columns, where each column lists one `selector: value` entry per
+selector, separated by `|`.
+
+Each valid key also gets a `dkim2` section (`dkim2_usable` and
+`dkim2_warnings` in CSV) saying whether DKIM2 verifiers could use it. DKIM2
+is still an Internet-Draft, so these notes follow the current drafts
+(draft-ietf-dkim-dkim2-dns-03 and draft-ietf-dkim-dkim2-spec-09) and are kept
+apart from the DKIM1 results, which follow published RFCs.
 
 ## Best practice: DNS resolvers
 

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- DKIM: check the key record for one or more selectors with `-s`/`--dkim`
+  on the CLI or `dkim_selectors` in `check_domains()`, covering syntax, key
+  type and size, revoked keys, and testing mode (RFC 6376 section 3.6.1,
+  RFC 8301, RFC 8463). Results appear under `dkim` in JSON output and as
+  `dkim_*` columns in CSV output.
+- DKIM2: each valid key gets separate DKIM2 readiness notes, including
+  `mldsa44` keys, deprecated tags, and the required RSA exponent
+  (draft-ietf-dkim-dkim2-dns-03, draft-ietf-dkim-dkim2-spec-09).
+
 ## 6.0.4
 
 ### Fixed
