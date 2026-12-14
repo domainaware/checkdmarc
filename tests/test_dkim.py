@@ -178,8 +178,57 @@ class TestParseDKIMRecord(unittest.TestCase):
             parse_dkim_record(f"v=DKIM1; rsa; p={RSA_2048}")
 
     def testControlCharacterInValue(self):
-        with self.assertRaisesRegex(DKIMSyntaxError, "n tag contains characters"):
+        with self.assertRaisesRegex(DKIMSyntaxError, "character '\\\\x01'"):
             parse_dkim_record(f"v=DKIM1; n=a\x01b; p={RSA_2048}")
+
+    def testInvalidWhitespaceRejected(self):
+        """Only SP, HTAB, and CRLF followed by SP/HTAB are whitespace (RFC
+        6376 s3.2), so a vertical tab or a bare line break is a syntax error,
+        even at the edge of a value where it would otherwise be stripped"""
+        for record in (
+            f"v=DKIM1; n=\vnotes; p={RSA_2048}",
+            f"v=DKIM1; n=one\ntwo; p={RSA_2048}",
+            f"v=DKIM1; n=one\rtwo; p={RSA_2048}",
+            f"v=DKIM1; n=one\r\ntwo; p={RSA_2048}",
+            f"\fv=DKIM1; p={RSA_2048}",
+        ):
+            with (
+                self.subTest(record=record[:20]),
+                self.assertRaises(DKIMSyntaxError),
+            ):
+                parse_dkim_record(record)
+
+    def testFoldedWhitespaceAccepted(self):
+        """CRLF followed by a space or tab is folding whitespace (RFC 6376
+        s3.2), including inside base64 key data"""
+        folded = f"{RSA_2048[:60]}\r\n\t{RSA_2048[60:]}"
+        result = parse_dkim_record(f"v=DKIM1;\r\n n=one\r\n two; p={folded}")
+        self.assertEqual(result["tags"]["n"]["value"], "one two")
+        self.assertEqual(result["tags"]["p"]["value"], RSA_2048)
+
+    def testListItemsMustBeWords(self):
+        """h=, s=, and t= items must be nonempty hyphenated-words, with "*"
+        allowed only in s= (RFC 6376 s3.6.1)"""
+        for record in (
+            f"v=DKIM1; s=email:; p={RSA_2048}",
+            f"v=DKIM1; t=; p={RSA_2048}",
+            f"v=DKIM1; h=sha256:bad token; p={RSA_2048}",
+            f"v=DKIM1; h=sha256::sha1; p={RSA_2048}",
+            f"v=DKIM1; t=*; p={RSA_2048}",
+            f"v=DKIM1; h=-sha256; p={RSA_2048}",
+        ):
+            with (
+                self.subTest(record=record[:30]),
+                self.assertRaises(DKIMSyntaxError),
+            ):
+                parse_dkim_record(record)
+
+    def testListItemsAccepted(self):
+        result = parse_dkim_record(
+            f"v=DKIM1; h=sha256:x-new-hash; s=*:email; t=s:x-flag2; p={RSA_2048}"
+        )
+        self.assertEqual(result["tags"]["s"]["value"], ["*", "email"])
+        self.assertEqual(result["tags"]["t"]["value"], ["s", "x-flag2"])
 
     def testSpfRecord(self):
         with self.assertRaises(SPFRecordFoundWhereDKIMRecordShouldBe):
@@ -258,8 +307,30 @@ class TestParseDKIMRecord(unittest.TestCase):
         self.assertEqual(result["tags"]["s"]["value"], ["email"])
 
     def testServiceNotEmail(self):
-        with self.assertRaisesRegex(UnusableDKIMKey, "cannot be used for email"):
+        """s= without email rules the key out for DKIM1 only; DKIM2 ignores
+        s=, so the error carries a usable DKIM2 assessment"""
+        with self.assertRaisesRegex(
+            UnusableDKIMKey, "DKIM1 receivers cannot use this key for email"
+        ) as context:
             parse_dkim_record(f"v=DKIM1; s=other; p={RSA_2048}")
+        data = cast(Any, context.exception.data)
+        self.assertTrue(data["dkim2"]["usable"])
+        self.assertIn("The s= tag is deprecated", data["dkim2"]["warnings"][0])
+
+    def testHashWithoutSha256CarriesDkim2(self):
+        """h= without sha256 rules the key out for DKIM1 only"""
+        with self.assertRaises(UnusableDKIMKey) as context:
+            parse_dkim_record(f"v=DKIM1; h=sha1; p={RSA_1024}")
+        data = cast(Any, context.exception.data)
+        self.assertTrue(data["dkim2"]["usable"])
+        # Warnings found before the DKIM1 problem travel with the error
+        self.assertEqual(len(data["warnings"]), 2)
+
+    def testBothFailuresHaveNoDkim2(self):
+        """A problem that rules the key out for both carries no assessment"""
+        with self.assertRaises(UnusableDKIMKey) as context:
+            parse_dkim_record(f"v=DKIM1; k=dsa; p={RSA_2048}")
+        self.assertIsNone(context.exception.data)
 
     def testUnknownTagIgnored(self):
         result = parse_dkim_record(f"v=DKIM1; x_custom=1; p={RSA_2048}")
@@ -345,14 +416,15 @@ class TestDKIM2Assessment(unittest.TestCase):
         self.assertIn("exponent is 3", result["dkim2"]["warnings"][0])
 
     def testMldsa44(self):
-        """ML-DSA-44 keys are raw 1312 bytes and DKIM2 only"""
+        """ML-DSA-44 keys are raw 1312 bytes and DKIM2 only, so they are not
+        valid for DKIM1 but are usable for DKIM2"""
         key = base64.b64encode(b"\x07" * 1312).decode()
-        result = parse_dkim_record(f"v=DKIM1; k=mldsa44; p={key}")
-        self.assertEqual(result["key_type"], "mldsa44")
-        self.assertEqual(result["key_size"], 1312 * 8)
-        self.assertTrue(result["dkim2"]["usable"])
-        self.assertEqual(len(result["warnings"]), 1)
-        self.assertIn("DKIM1 verifiers cannot use this key", result["warnings"][0])
+        with self.assertRaisesRegex(
+            UnusableDKIMKey, "DKIM1 verifiers cannot use this key"
+        ) as context:
+            parse_dkim_record(f"v=DKIM1; k=mldsa44; p={key}")
+        data = cast(Any, context.exception.data)
+        self.assertEqual(data["dkim2"], {"usable": True, "warnings": []})
 
     def testMldsa44WrongLength(self):
         key = base64.b64encode(b"\x07" * 1300).decode()
@@ -472,6 +544,63 @@ class TestQueryDKIMRecord(unittest.TestCase):
         ):
             query_dkim_record("example.com", "google")
 
+    def testOsErrorReportedAsLookupFailure(self):
+        """query_dns() re-raises OSError after its retries; that fails the
+        selector instead of aborting the scan"""
+        with (
+            _patch_dns({(TARGET, "TXT"): OSError("network unreachable")}),
+            self.assertRaisesRegex(DKIMRecordNotFound, "network unreachable"),
+        ):
+            query_dkim_record("example.com", "google")
+
+    def testWildcardSpfAnswer(self):
+        """A wildcard SPF answer gets the SPF diagnosis, not a not-found error"""
+        with (
+            _patch_dns({(TARGET, "TXT"): ["v=spf1 include:example.net -all"]}),
+            self.assertRaisesRegex(
+                SPFRecordFoundWhereDKIMRecordShouldBe, "answered by a wildcard"
+            ),
+        ):
+            query_dkim_record("example.com", "google")
+
+    def testSpfBesideDkimRecordIsIgnored(self):
+        """An SPF record beside a DKIM1 record is ignored like any other
+        non-DKIM1 record, without being reported as a future version"""
+        record = f"v=DKIM1; p={RSA_2048}"
+        with _patch_dns({(TARGET, "TXT"): ["v=spf1 -all", record]}):
+            result = query_dkim_record("example.com", "google")
+        self.assertEqual(result["record"], record)
+        self.assertEqual(result["warnings"], [])
+
+    def testIgnoredRecordsKeptInNotFoundError(self):
+        with (
+            _patch_dns({(TARGET, "TXT"): ["v=DKIM3; p=abc"]}),
+            self.assertRaisesRegex(DKIMRecordNotFound, "(?s)were ignored.*v=DKIM3"),
+        ):
+            query_dkim_record("example.com", "google")
+
+    def testIgnoredRecordsKeptInMultipleError(self):
+        with (
+            _patch_dns({(TARGET, "TXT"): ["p=a", "k=rsa; p=b", "v=DKIM3; p=c"]}),
+            self.assertRaisesRegex(MultipleDKIMRecords, "(?s)were ignored.*v=DKIM3"),
+        ):
+            query_dkim_record("example.com", "google")
+
+    def testCnameCheckIgnoresFutureVersions(self):
+        """A future-version record at the CNAME target is filtered the same
+        way as in the main lookup, so it does not cause a conflict warning"""
+        record = f"v=DKIM1; p={RSA_2048}"
+        esp = "s1.domainkey.esp.example.net"
+        with _patch_dns(
+            {
+                (TARGET, "TXT"): [record],
+                (TARGET, "CNAME"): [esp],
+                (esp, "TXT"): [record, "v=DKIM3; p=abc"],
+            }
+        ):
+            result = query_dkim_record("example.com", "google")
+        self.assertEqual(result["warnings"], [])
+
     def testMultiLabelSelector(self):
         """Selectors may contain dots (RFC 6376 s3.1)"""
         target = "2024.eu._domainkey.example.com"
@@ -537,6 +666,45 @@ class TestCheckDKIM(unittest.TestCase):
         self.assertTrue(result["valid"])
         self.assertEqual(result["cname"], esp)
         self.assertEqual(len(result["warnings"]), 2)
+
+    def testBareStringIsOneSelector(self):
+        """A str is not split into one selector per character"""
+        with _patch_dns({(TARGET, "TXT"): [f"p={RSA_2048}"]}):
+            results = cast(Any, check_dkim("example.com", "google"))
+        self.assertEqual([r["selector"] for r in results], ["google"])
+        self.assertTrue(results[0]["valid"])
+
+    def testOsErrorDoesNotAbortOtherSelectors(self):
+        with _patch_dns(
+            {
+                (TARGET, "TXT"): OSError("network unreachable"),
+                ("s1._domainkey.example.com", "TXT"): [f"p={RSA_2048}"],
+            }
+        ):
+            results = cast(Any, check_dkim("example.com", ["google", "s1"]))
+        self.assertFalse(results[0]["valid"])
+        self.assertTrue(results[1]["valid"])
+
+    def testDkim1FailureKeepsDkim2Assessment(self):
+        """An mldsa44 key is invalid for DKIM1 but keeps its DKIM2 result"""
+        key = base64.b64encode(b"\x07" * 1312).decode()
+        with _patch_dns({(TARGET, "TXT"): [f"v=DKIM1; k=mldsa44; p={key}"]}):
+            result = cast(Any, check_dkim("example.com", ["google"])[0])
+        self.assertFalse(result["valid"])
+        self.assertIn("DKIM1 verifiers cannot use this key", result["error"])
+        self.assertEqual(result["dkim2"], {"usable": True, "warnings": []})
+
+    def testDkim1FailureKeepsWarnings(self):
+        with _patch_dns({(TARGET, "TXT"): [f"v=DKIM1; h=sha1; p={RSA_1024}"]}):
+            result = cast(Any, check_dkim("example.com", ["google"])[0])
+        self.assertFalse(result["valid"])
+        self.assertEqual(len(result["warnings"]), 2)
+        self.assertTrue(result["dkim2"]["usable"])
+
+    def testRevokedKeyHasNoDkim2(self):
+        with _patch_dns({(TARGET, "TXT"): ["v=DKIM1; p="]}):
+            result = cast(Any, check_dkim("example.com", ["google"])[0])
+        self.assertNotIn("dkim2", result)
 
     def testInvalidSelectorReportedAsError(self):
         result = cast(Any, check_dkim("example.com", ["bad_selector"])[0])

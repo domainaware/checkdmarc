@@ -439,13 +439,17 @@ def results_to_csv_rows(
             row["dkim_errors"] = "|".join(
                 f"{d['selector']}: {d['error']}" for d in _dkim if not d["valid"]
             )
+            # DKIM2 results are reported for every key that parsed, including
+            # keys only DKIM1 verifiers cannot use
             row["dkim2_usable"] = "|".join(
-                f"{d['selector']}: {d['dkim2']['usable']}" for d in _dkim if d["valid"]
+                f"{d['selector']}: {d['dkim2']['usable']}"
+                for d in _dkim
+                if "dkim2" in d
             )
             row["dkim2_warnings"] = "|".join(
                 f"{d['selector']}: {warning}"
                 for d in _dkim
-                if d["valid"]
+                if "dkim2" in d
                 for warning in d["dkim2"]["warnings"]
             )
             row["dkim_warnings"] = "|".join(
@@ -524,6 +528,20 @@ def results_to_csv_rows(
     return rows
 
 
+DKIM_CSV_FIELDS = [
+    "dkim_selectors",
+    "dkim_valid",
+    "dkim_key_types",
+    "dkim_key_sizes",
+    "dkim_testing",
+    "dkim_cnames",
+    "dkim_errors",
+    "dkim_warnings",
+    "dkim2_usable",
+    "dkim2_warnings",
+]
+
+
 def results_to_csv(
     results: DomainCheckResult | list[DomainCheckResult],
 ) -> str:
@@ -575,23 +593,18 @@ def results_to_csv(
         "bimi_selector",
         "bimi_error",
         "bimi_warnings",
-        "dkim_selectors",
-        "dkim_valid",
-        "dkim_key_types",
-        "dkim_key_sizes",
-        "dkim_testing",
-        "dkim_cnames",
-        "dkim_errors",
-        "dkim_warnings",
-        "dkim2_usable",
-        "dkim2_warnings",
         "smtp_tls_reporting_error",
         "smtp_tls_reporting_warnings",
     ]
+    rows = results_to_csv_rows(results)
+    if any("dkim_selectors" in row for row in rows):
+        # DKIM is only checked when selectors are given, so its columns are
+        # added only then, and last, so that output without DKIM checks is
+        # unchanged and the other columns keep their positions
+        fields += DKIM_CSV_FIELDS
     output = StringIO(newline="\n")
     writer = DictWriter(output, fieldnames=fields)
     writer.writeheader()
-    rows = results_to_csv_rows(results)
     writer.writerows(rows)
     output.flush()
 

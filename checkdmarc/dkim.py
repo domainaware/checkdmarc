@@ -52,15 +52,18 @@ DKIM_SELECTOR_REGEX = re.compile(rf"{_SELECTOR_LABEL}(?:\.{_SELECTOR_LABEL})*")
 # letter, digit, or underscore. Tag names are case-sensitive.
 DKIM_TAG_NAME_REGEX = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 
-# RFC 6376 section 3.2: tag-value is visible characters other than ";",
-# with whitespace allowed only between them. This checks a value after its
-# leading and trailing whitespace has been removed.
-DKIM_TAG_VALUE_REGEX = re.compile(
-    r"(?:[\x21-\x3A\x3C-\x7E](?:[ \t\r\n]*[\x21-\x3A\x3C-\x7E])*)?"
-)
+# RFC 6376 section 3.2: a folded line break (CRLF followed by a space or tab)
+# is whitespace; once folds are removed, the only whitespace left is spaces
+# and tabs, and any other character outside printable ASCII is not allowed
+_FOLD_REGEX = re.compile(r"\r\n(?=[ \t])")
+_INVALID_CHARACTER_REGEX = re.compile(r"[^\t\x20-\x7E]")
 
-# Whitespace that RFC 6376 section 3.2 allows inside base64 data (FWS)
-_WHITESPACE_REGEX = re.compile(r"[ \t\r\n]+")
+# Whitespace allowed inside base64 data, after folds are removed
+_WHITESPACE_REGEX = re.compile(r"[ \t]+")
+
+# RFC 6376 section 3.6.1: items in the h=, s=, and t= lists are
+# hyphenated-word = ALPHA [ *(ALPHA / DIGIT / "-") (ALPHA / DIGIT) ]
+_HYPHENATED_WORD_REGEX = re.compile(r"[A-Za-z](?:[A-Za-z0-9\-]*[A-Za-z0-9])?")
 
 # RFC 8301 section 3.2: signers MUST use RSA keys of at least 1024 bits and
 # SHOULD use keys of at least 2048 bits
@@ -213,7 +216,13 @@ class ParsedDKIMRecord(TypedDict):
     dkim2: DKIM2Assessment
 
 
-class DKIMFailure(TypedDict):
+class _DKIMFailureOptional(TypedDict, total=False):
+    # Present when the record parsed but DKIM1 verifiers cannot use the key,
+    # because DKIM2 verifiers may still be able to
+    dkim2: DKIM2Assessment
+
+
+class DKIMFailure(_DKIMFailureOptional):
     selector: str
     valid: Literal[False]
     error: str
@@ -243,7 +252,12 @@ DKIMResult = DKIMSuccess | DKIMFailure
 def _split_list(value: str) -> list[str]:
     """Splits a colon-separated tag value, ignoring whitespace around items
     (RFC 6376 section 3.6.1 allows FWS around the ":" separators)"""
-    return [item.strip() for item in value.split(":")]
+    return [item.strip(" \t") for item in value.split(":")]
+
+
+def _is_spf_record(record: str) -> bool:
+    """Tells whether a TXT record is an SPF record"""
+    return record.strip().lower().startswith("v=spf1")
 
 
 def _has_other_version(record: str) -> bool:
@@ -315,33 +329,50 @@ def query_dkim_record(
         raise DKIMRecordNotFound(
             f"{target} exists, but it has no TXT record holding a DKIM key."
         )
-    except dns.exception.DNSException as error:
+    except (dns.exception.DNSException, OSError) as error:
+        # query_dns() re-raises socket-level OSErrors once its retries are
+        # used up; either way this selector failed, not the whole scan
         raise DKIMRecordNotFound(f"Could not look up {target}: {error}")
 
     # RFC 6376 section 3.6.1 and draft-ietf-dkim-dkim2-dns-03 section 3:
-    # records whose v= tag is not "DKIM1" are discarded before counting
-    ignored = [r for r in records if _has_other_version(r)]
+    # records whose v= tag is not "DKIM1" are discarded before counting.
+    # SPF records are set apart so that a wildcard SPF answer gets its own
+    # diagnosis instead of being counted as a future DKIM version.
+    spf_records = [r for r in records if _is_spf_record(r)]
+    ignored = [r for r in records if _has_other_version(r) and not _is_spf_record(r)]
     records = [r for r in records if not _has_other_version(r)]
+    ignored_note = ""
     if len(ignored) > 0:
         ignored_str = "\n\n".join(ignored)
-        warnings.append(
+        ignored_note = (
             f"TXT records at {target} with a version other than DKIM1 were "
             f"ignored (RFC 6376 section 3.6.1).\n\n{ignored_str}"
         )
+        warnings.append(ignored_note)
     if len(records) == 0:
-        raise DKIMRecordNotFound(
-            f"{target} exists, but it has no TXT record holding a DKIM key."
-        )
+        if len(spf_records) > 0:
+            raise SPFRecordFoundWhereDKIMRecordShouldBe(
+                f"Found an SPF record at {target} where a DKIM key record "
+                "should be; most likely, the selector does not exist and the "
+                "request for TXT records was answered by a wildcard record."
+            )
+        message = f"{target} exists, but it has no TXT record holding a DKIM key."
+        if ignored_note:
+            message = f"{message} {ignored_note}"
+        raise DKIMRecordNotFound(message)
     if len(records) > 1:
         # RFC 6376 section 3.6.2.2: "TXT RRs MUST be unique for a particular
         # selector name". With more than one, the result is undefined, so
         # receivers may pick either record.
         records_str = "\n\n".join(records)
-        raise MultipleDKIMRecords(
+        message = (
             f"Multiple TXT records were found at {target}. Only one is "
             "permitted, and receivers may use any of them (RFC 6376 section "
             f"3.6.2.2).\n\n{records_str}"
         )
+        if ignored_note:
+            message = f"{message}\n\n{ignored_note}"
+        raise MultipleDKIMRecords(message)
     record = records[0]
 
     cname = None
@@ -367,7 +398,8 @@ def query_dkim_record(
         target,
         record,
         record_kind="DKIM key",
-        is_record=lambda r: True,
+        # Count only the records the main lookup would use
+        is_record=lambda r: not _has_other_version(r),
         multiple_records_outcome=(
             "may use any of them, because the result is undefined "
             "(RFC 6376 section 3.6.2.2)"
@@ -421,38 +453,51 @@ def parse_dkim_record(
         :exc:`checkdmarc.dkim.SPFRecordFoundWhereDKIMRecordShouldBe`
         :exc:`checkdmarc.dkim.DKIMSyntaxError`
         :exc:`checkdmarc.dkim.DKIMKeyRevoked`
-        :exc:`checkdmarc.dkim.UnusableDKIMKey`
+        :exc:`checkdmarc.dkim.UnusableDKIMKey` - when the key cannot be used
+        by DKIM1 verifiers. If the record is otherwise well formed, the
+        exception's ``data`` holds ``warnings`` and the ``dkim2`` assessment,
+        because DKIM2 verifiers may still be able to use the key.
     """
     logger.debug("Parsing the DKIM key record")
     warnings: list[str] = []
-    record = record.strip()
-    if record.lower().startswith("v=spf1"):
+    # RFC 6376 section 3.2: the only whitespace allowed is spaces, tabs, and
+    # line breaks folded as CRLF followed by a space or tab (FWS). Folds are
+    # removed first, so any other control character left is an error.
+    record = _FOLD_REGEX.sub("", record)
+    invalid_character = _INVALID_CHARACTER_REGEX.search(record)
+    record = record.strip(" \t")
+    if _is_spf_record(record):
         raise SPFRecordFoundWhereDKIMRecordShouldBe(
             "Found an SPF record where a DKIM key record should be; most "
             "likely, the selector does not exist and the request for TXT "
             "records was answered by a wildcard record."
         )
+    if invalid_character is not None:
+        raise DKIMSyntaxError(
+            f"The record contains the character {invalid_character.group()!r}, "
+            "which is not allowed. Only printable ASCII characters, spaces, "
+            "tabs, and folded line breaks are permitted (RFC 6376 section 3.2)."
+        )
 
     # RFC 6376 section 3.2: tag-list = tag-spec *( ";" tag-spec ) [ ";" ]
     raw_specs = record.split(";")
-    if raw_specs[-1].strip() == "":
+    if raw_specs[-1].strip(" \t") == "":
         # The optional trailing ";" leaves an empty final item
         raw_specs = raw_specs[:-1]
     raw_tags: dict[str, str] = {}
     order: list[str] = []
     for spec in raw_specs:
+        # Values need no character check of their own: the whole-record
+        # check above already allows only printable ASCII, spaces, and tabs,
+        # and splitting on ";" removes the one visible character that
+        # tag-value excludes (RFC 6376 section 3.2)
         name, separator, value = spec.partition("=")
-        name = name.strip()
-        value = value.strip()
+        spec_text = spec.strip(" \t")
+        name = name.strip(" \t")
+        value = value.strip(" \t")
         if separator == "" or DKIM_TAG_NAME_REGEX.fullmatch(name) is None:
             raise DKIMSyntaxError(
-                f"{spec.strip()!r} is not a valid tag=value pair "
-                "(RFC 6376 section 3.2)."
-            )
-        if DKIM_TAG_VALUE_REGEX.fullmatch(value) is None:
-            raise DKIMSyntaxError(
-                f"The value of the {name} tag contains characters that are "
-                "not allowed (RFC 6376 section 3.2)."
+                f"{spec_text!r} is not a valid tag=value pair (RFC 6376 section 3.2)."
             )
         if name in raw_tags:
             # RFC 6376 section 3.2: "Tags with duplicate names MUST NOT
@@ -484,10 +529,31 @@ def parse_dkim_record(
             "The record is missing the required p tag (RFC 6376 section 3.6.1)."
         )
 
+    # RFC 6376 section 3.6.1: the h=, s=, and t= tags are colon-separated
+    # lists with at least one item, and every item is a hyphenated-word
+    # ("*" is also allowed in s=)
+    lists: dict[str, list[str]] = {}
+    for name in ("h", "s", "t"):
+        if name not in raw_tags:
+            continue
+        items = _split_list(raw_tags[name])
+        for item in items:
+            if (name == "s" and item == "*") or _HYPHENATED_WORD_REGEX.fullmatch(
+                item
+            ) is not None:
+                continue
+            raise DKIMSyntaxError(
+                f"The {name} tag contains "
+                f"{'an empty item' if item == '' else f'the invalid item {item!r}'}"
+                "; each item must be a word made of letters, digits, and "
+                "hyphens (RFC 6376 section 3.6.1)."
+            )
+        lists[name] = items
+
     tags: DKIMTags = {}
     for name in order:
-        if name in ("h", "s", "t"):
-            tags[name] = {"value": _split_list(raw_tags[name])}
+        if name in lists:
+            tags[name] = {"value": lists[name]}
         elif name == "p":
             tags[name] = {"value": _WHITESPACE_REGEX.sub("", raw_tags[name])}
         else:
@@ -500,6 +566,14 @@ def parse_dkim_record(
             if name in DKIM_TAGS:
                 tag["description"] = DKIM_TAGS[name]["description"]
 
+    # DKIM1 and DKIM2 verifiers can disagree about one key: DKIM2 ignores the
+    # h= and s= restrictions, and mldsa44 keys exist only for DKIM2. Problems
+    # that rule the key out for only one of them are collected here, so that
+    # a key unusable for DKIM1 still gets its DKIM2 assessment and vice versa.
+    # Problems that rule it out for both raise right away.
+    dkim1_problems: list[str] = []
+    dkim2_problems: list[str] = []
+
     key_type = raw_tags.get("k", DKIM_TAGS["k"]["default"])
     if key_type not in _KNOWN_KEY_TYPES:
         # RFC 6376 section 6.1.2: a verifier that does not support the key
@@ -510,14 +584,14 @@ def parse_dkim_record(
             f"only, {DKIM2_DNS_DRAFT})."
         )
 
-    if "h" in raw_tags:
-        hashes = _split_list(raw_tags["h"])
+    if "h" in lists:
+        hashes = lists["h"]
         if "sha256" not in hashes:
             # RFC 8301 section 3.1: sha256 is the only hash receivers may
             # accept, so a key restricted to other hashes cannot be used
-            raise UnusableDKIMKey(
-                "The h tag does not allow sha256, the only hash receivers "
-                "accept (RFC 8301 section 3.1)."
+            dkim1_problems.append(
+                "The h tag does not allow sha256, the only hash DKIM1 "
+                "receivers accept (RFC 8301 section 3.1)."
             )
         if "sha1" in hashes:
             warnings.append(
@@ -531,25 +605,24 @@ def parse_dkim_record(
                     "ignored (RFC 6376 section 3.6.1)."
                 )
 
-    if "s" in raw_tags:
-        services = _split_list(raw_tags["s"])
+    if "s" in lists:
+        services = lists["s"]
         if "*" not in services and "email" not in services:
-            raise UnusableDKIMKey(
-                'The s tag does not include "email" or "*", so this key '
-                "cannot be used for email (RFC 6376 section 3.6.1)."
+            dkim1_problems.append(
+                'The s tag does not include "email" or "*", so DKIM1 '
+                "receivers cannot use this key for email (RFC 6376 section "
+                "3.6.1)."
             )
 
     testing = False
-    if "t" in raw_tags:
-        flags = _split_list(raw_tags["t"])
-        if "y" in flags:
-            testing = True
-            warnings.append(
-                "The t=y flag marks this key as being in testing mode, so "
-                "receivers must treat mail it signs like unsigned mail "
-                "(RFC 6376 section 3.6.1). Remove the flag once testing is "
-                "complete."
-            )
+    if "t" in lists and "y" in lists["t"]:
+        testing = True
+        warnings.append(
+            "The t=y flag marks this key as being in testing mode, so "
+            "receivers must treat mail it signs like unsigned mail "
+            "(RFC 6376 section 3.6.1). Remove the flag once testing is "
+            "complete."
+        )
 
     key_data = str(tags["p"]["value"])
     if key_data == "":
@@ -564,8 +637,6 @@ def parse_dkim_record(
     except (binascii.Error, ValueError):
         raise DKIMSyntaxError("The p tag is not valid base64 (RFC 6376 section 3.6.1).")
 
-    dkim2_usable = True
-    dkim2_warnings: list[str] = []
     key_size: int | None
     if key_type == "ed25519":
         # RFC 8463 section 4.2: the p= value is the raw 32-byte Ed25519 key
@@ -588,16 +659,15 @@ def parse_dkim_record(
         # ML-DSA keys are not described by a bit length the way RSA keys
         # are, so report the public key size in bits for consistency
         key_size = DKIM_MLDSA44_KEY_BYTES * 8
-        warnings.append(
+        dkim1_problems.append(
             "mldsa44 keys are defined only for DKIM2, so DKIM1 verifiers "
             f"cannot use this key ({DKIM2_DNS_DRAFT} section 4.2)."
         )
     else:
         # RFC 6376 section 3.6.1 describes an ASN.1 DER RSAPublicKey, but
         # signers widely publish the SubjectPublicKeyInfo form instead and
-        # receivers accept both (draft-ietf-dkim-dkim2-dns-03 sections 4.2 and 6
-        # makes both forms explicit, resolving RFC 6376 errata 3017, 6674,
-        # and 7001)
+        # receivers accept both (draft-ietf-dkim-dkim2-dns-03 sections 4.2
+        # and 6 make both forms explicit)
         try:
             public_key = load_der_public_key(key_bytes)
         except (ValueError, UnsupportedAlgorithm):
@@ -613,7 +683,8 @@ def parse_dkim_record(
         key_size = public_key.key_size
         if key_size < DKIM_RSA_MINIMUM_KEY_BITS:
             # RFC 8301 section 3.2: verifiers MUST NOT consider signatures
-            # made with RSA keys under 1024 bits valid
+            # made with RSA keys under 1024 bits valid. DKIM2 keeps the same
+            # minimum (draft-ietf-dkim-dkim2-spec-09 section 3.2).
             raise UnusableDKIMKey(
                 f"The RSA key is {key_size} bits; receivers reject keys "
                 f"under {DKIM_RSA_MINIMUM_KEY_BITS} bits "
@@ -627,12 +698,12 @@ def parse_dkim_record(
             )
         exponent = public_key.public_numbers().e
         if exponent != DKIM2_RSA_PUBLIC_EXPONENT:
-            dkim2_usable = False
-            dkim2_warnings.append(
+            dkim2_problems.append(
                 f"The RSA public exponent is {exponent}; DKIM2 requires "
                 f"{DKIM2_RSA_PUBLIC_EXPONENT} ({DKIM2_SPEC_DRAFT} section 3.2)."
             )
 
+    dkim2_notes: list[str] = []
     deprecated = [name for name in order if name in DKIM2_DEPRECATED_TAGS]
     if len(deprecated) > 0:
         listed = ", ".join(f"{name}=" for name in deprecated)
@@ -646,7 +717,19 @@ def parse_dkim_record(
                 " Because t= is ignored, DKIM2 verifiers will not treat this "
                 "key as being in testing mode."
             )
-        dkim2_warnings.append(note)
+        dkim2_notes.append(note)
+    dkim2: DKIM2Assessment = {
+        "usable": len(dkim2_problems) == 0,
+        "warnings": dkim2_problems + dkim2_notes,
+    }
+
+    if len(dkim1_problems) > 0:
+        # The record is well formed, so its DKIM2 assessment and warnings
+        # travel with the error for check_dkim() to report
+        raise UnusableDKIMKey(
+            " ".join(dkim1_problems),
+            data={"dkim2": dkim2, "warnings": warnings},
+        )
 
     return {
         "tags": tags,
@@ -654,7 +737,7 @@ def parse_dkim_record(
         "key_size": key_size,
         "testing": testing,
         "warnings": warnings,
-        "dkim2": {"usable": dkim2_usable, "warnings": dkim2_warnings},
+        "dkim2": dkim2,
     }
 
 
@@ -676,7 +759,8 @@ def check_dkim(
 
     Args:
         domain (str): A domain name
-        selectors (list): One or more DKIM selectors
+        selectors (list): One or more DKIM selectors. A single ``str`` is
+                          treated as one selector.
         include_tag_descriptions (bool): Include descriptions in parsed results
         nameservers (list): A list of nameservers to query
         resolver (dns.resolver.Resolver): A resolver object to use for DNS
@@ -709,8 +793,15 @@ def check_dkim(
                 found
               - ``cname`` - The CNAME target, or ``None``
               - ``warnings`` - warning conditions found before the error
+              - ``dkim2`` - Only when the record is well formed but DKIM1
+                verifiers cannot use the key (for example, an ``mldsa44``
+                key): ``usable`` and ``warnings`` for DKIM2 verifiers
     """
     domain = normalize_domain(domain)
+    if isinstance(selectors, str):
+        # A str is itself a sequence of characters, so treat a bare string as
+        # one selector instead of checking each of its letters
+        selectors = [selectors]
     results: list[DKIMResult] = []
     seen: set[str] = set()
     for selector in selectors:
@@ -759,5 +850,11 @@ def check_dkim(
                 "cname": cname,
                 "warnings": warnings,
             }
+            if error.data is not None:
+                # A well-formed key that only DKIM1 verifiers cannot use
+                # still carries its warnings and DKIM2 assessment
+                failure["warnings"] = warnings + error.data.get("warnings", [])
+                if "dkim2" in error.data:
+                    failure["dkim2"] = error.data["dkim2"]
             results.append(failure)
     return results

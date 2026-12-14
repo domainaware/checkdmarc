@@ -67,11 +67,14 @@ checkdmarc -s google s1 -- example.com
 ```
 
 JSON output gets a `dkim` list with one entry per selector. CSV output gets
-`dkim_*` columns, where each column lists one `selector: value` entry per
-selector, separated by `|`.
+`dkim_*` columns after all the existing columns, where each column lists one
+`selector: value` entry per selector, separated by `|`. Without `-s`, the
+CSV columns are unchanged.
 
-Each valid key also gets a `dkim2` section (`dkim2_usable` and
-`dkim2_warnings` in CSV) saying whether DKIM2 verifiers could use it. DKIM2
+Each key that parses also gets a `dkim2` section (`dkim2_usable` and
+`dkim2_warnings` in CSV) saying whether DKIM2 verifiers could use it. DKIM1
+validity and DKIM2 usability are judged separately: for example, an `mldsa44`
+key is not valid for DKIM1 but can be usable for DKIM2. DKIM2
 is still an Internet-Draft, so these notes follow the current drafts
 (draft-ietf-dkim-dkim2-dns-03 and draft-ietf-dkim-dkim2-spec-09) and are kept
 apart from the DKIM1 results, which follow published RFCs.

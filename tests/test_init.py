@@ -242,6 +242,15 @@ def _full_result(
                 "cname": None,
                 "warnings": [],
             },
+            {
+                "selector": "pq",
+                "valid": False,
+                "error": "DKIM2 only",
+                "record": "v=DKIM1; k=mldsa44; p=KEY",
+                "cname": None,
+                "warnings": [],
+                "dkim2": {"usable": True, "warnings": []},
+            },
         ]
     if with_errors:
         result["ns"] = {"hostnames": [], "error": "DNS error"}
@@ -426,14 +435,18 @@ class TestResultsToCsv(unittest.TestCase):
         row = checkdmarc.results_to_csv_rows(
             cast(checkdmarc.DomainCheckResult, _full_result(with_dkim=True))
         )[0]
-        self.assertEqual(row["dkim_selectors"], "google|s1|old")
+        self.assertEqual(row["dkim_selectors"], "google|s1|old|pq")
         self.assertFalse(row["dkim_valid"])
         self.assertEqual(row["dkim_key_types"], "google: rsa|s1: ed25519")
         self.assertEqual(row["dkim_key_sizes"], "google: 1024|s1: 256")
         self.assertEqual(row["dkim_testing"], "google")
         self.assertEqual(row["dkim_cnames"], "s1: s1.domainkey.esp.example.net")
-        self.assertEqual(row["dkim_errors"], "old: revoked")
+        self.assertEqual(row["dkim_errors"], "old: revoked|pq: DKIM2 only")
         self.assertEqual(row["dkim_warnings"], "google: small key|google: testing mode")
+        # Keys that fail only DKIM1 (pq) still report their DKIM2 result, and
+        # keys that never parsed (old) report none
+        self.assertEqual(row["dkim2_usable"], "google: True|s1: False|pq: True")
+        self.assertEqual(row["dkim2_warnings"], "google: t= ignored|s1: bad exponent")
 
     def testDkimCsvAllValid(self):
         result = _full_result(with_dkim=True)
@@ -459,9 +472,31 @@ class TestResultsToCsv(unittest.TestCase):
             cast(checkdmarc.DomainCheckResult, _full_result(with_dkim=True))
         )
         rows = list(csv.DictReader(io.StringIO(csv_text)))
-        self.assertEqual(rows[0]["dkim_selectors"], "google|s1|old")
+        self.assertEqual(rows[0]["dkim_selectors"], "google|s1|old|pq")
         self.assertEqual(rows[0]["dkim_valid"], "False")
-        self.assertEqual(rows[0]["dkim2_usable"], "google: True|s1: False")
+        self.assertEqual(rows[0]["dkim2_usable"], "google: True|s1: False|pq: True")
+
+    def testCsvHeaderUnchangedWithoutDkim(self):
+        """Without DKIM selectors, the CSV header has no DKIM columns"""
+        header = checkdmarc.results_to_csv(
+            cast(checkdmarc.DomainCheckResult, _full_result())
+        ).splitlines()[0]
+        columns = header.split(",")
+        self.assertFalse(any(c.startswith(("dkim_", "dkim2_")) for c in columns))
+        self.assertTrue(header.endswith("smtp_tls_reporting_warnings"))
+
+    def testDkimCsvColumnsAddedLast(self):
+        """With DKIM selectors, the DKIM columns follow every existing column,
+        so the existing columns keep their positions"""
+        without = checkdmarc.results_to_csv(
+            cast(checkdmarc.DomainCheckResult, _full_result())
+        ).splitlines()[0]
+        with_dkim = checkdmarc.results_to_csv(
+            cast(checkdmarc.DomainCheckResult, _full_result(with_dkim=True))
+        ).splitlines()[0]
+        self.assertEqual(
+            with_dkim, without + "," + ",".join(checkdmarc.DKIM_CSV_FIELDS)
+        )
 
     def testDkimInJson(self):
         output = json.loads(
