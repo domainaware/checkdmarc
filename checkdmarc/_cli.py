@@ -127,6 +127,18 @@ def _main():
         default="default",
         help='the BIMI selector to use (default "default")',
     )
+    arg_parser.add_argument(
+        "-s",
+        "--dkim",
+        "--dkim-selector",
+        "--dkim-selectors",
+        dest="dkim_selectors",
+        metavar="SELECTOR",
+        nargs="+",
+        action="extend",
+        help="one or more DKIM selectors to check on each domain "
+        "(DKIM is not checked unless selectors are given)",
+    )
     arg_parser.add_argument("-v", "--version", action="version", version=__version__)
     arg_parser.add_argument(
         "-w",
@@ -186,6 +198,7 @@ def _main():
         timeout=args.timeout,
         retries=args.retries,
         bimi_selector=args.bimi_selector,
+        dkim_selectors=args.dkim_selectors,
         wait=args.wait,
     )
 

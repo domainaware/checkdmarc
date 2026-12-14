@@ -14,6 +14,13 @@
    :members:
 ```
 
+## checkdmarc.dkim
+
+```{eval-rst}
+.. automodule:: checkdmarc.dkim
+   :members:
+```
+
 ## checkdmarc.dmarc
 
 ```{eval-rst}

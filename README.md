@@ -29,6 +29,12 @@ Please consider [sponsoring my work](https://github.com/sponsors/seanthegeek) if
 - BIMI
   - Validation of the mark format and certificate against the [Minimum Security Requirements for Issuance of Mark Certificates](https://bimigroup.org/resources/VMC_Requirements_latest.pdf)
   - Parsing of the mark certificate
+- DKIM (optional; pass one or more selectors with `-s`)
+  - Parsing and validation of key records for each selector
+  - Key type and size checks (RSA and Ed25519), revoked keys, and testing mode
+  - Shows the CNAME target when an email service provider hosts the key
+  - Separate DKIM2 readiness notes, based on the DKIM2 Internet-Drafts
+    (ML-DSA-44 keys, deprecated tags, RSA exponent)
 - MX records
   - Preference
   - IPv4 and IPv6 addresses
