@@ -61,6 +61,18 @@ _INVALID_CHARACTER_REGEX = re.compile(r"[^\t\x20-\x7E]")
 # Whitespace allowed inside base64 data, after folds are removed
 _WHITESPACE_REGEX = re.compile(r"[ \t]+")
 
+# RFC 6376 section 3.6.1: n= is a qp-section from RFC 2045 section 6.7:
+# printable characters other than "=", spaces, and tabs, where "=" must
+# start a hex-octet ("=" and two hexadecimal digits). RFC 2045 requires
+# uppercase hex digits from encoders but lets robust decoders accept
+# lowercase, so both are accepted here.
+_QP_TEXT = r"(?:=[0-9A-Fa-f]{2}|[\x21-\x3C\x3E-\x7E])"
+_QP_SECTION_REGEX = re.compile(rf"(?:{_QP_TEXT}(?:[ \t]*{_QP_TEXT})*)?")
+
+# RFC 6376 section 2.10: base64string is base64 characters followed by an
+# optional one or two "=" padding characters
+_BASE64STRING_REGEX = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+
 # RFC 6376 section 3.6.1: items in the h=, s=, and t= lists are
 # hyphenated-word = ALPHA [ *(ALPHA / DIGIT / "-") (ALPHA / DIGIT) ]
 _HYPHENATED_WORD_REGEX = re.compile(r"[A-Za-z](?:[A-Za-z0-9\-]*[A-Za-z0-9])?")
@@ -394,22 +406,27 @@ def query_dkim_record(
         # used up.
         logger.debug(f"CNAME lookup for {target} failed: {error}")
 
-    cname_warning = _txt_cname_conflict_warning(
-        target,
-        record,
-        record_kind="DKIM key",
-        # Count only the records the main lookup would use
-        is_record=lambda r: not _has_other_version(r),
-        multiple_records_outcome=(
-            "may use any of them, because the result is undefined "
-            "(RFC 6376 section 3.6.2.2)"
-        ),
-        lookup=query_dns,
-        nameservers=nameservers,
-        resolver=resolver,
-        timeout=timeout,
-        retries=retries,
-    )
+    cname_warning = None
+    if cname is not None:
+        # Only a delegated selector can have a TXT/CNAME conflict. Skipping
+        # the probe otherwise avoids a second CNAME lookup, which matters
+        # because query_dns() does not cache failed lookups.
+        cname_warning = _txt_cname_conflict_warning(
+            target,
+            record,
+            record_kind="DKIM key",
+            # Count only the records the main lookup would use
+            is_record=lambda r: not _has_other_version(r),
+            multiple_records_outcome=(
+                "may use any of them, because the result is undefined "
+                "(RFC 6376 section 3.6.2.2)"
+            ),
+            lookup=query_dns,
+            nameservers=nameservers,
+            resolver=resolver,
+            timeout=timeout,
+            retries=retries,
+        )
     if cname_warning is not None:
         warnings.append(cname_warning)
 
@@ -454,9 +471,13 @@ def parse_dkim_record(
         :exc:`checkdmarc.dkim.DKIMSyntaxError`
         :exc:`checkdmarc.dkim.DKIMKeyRevoked`
         :exc:`checkdmarc.dkim.UnusableDKIMKey` - when the key cannot be used
-        by DKIM1 verifiers. If the record is otherwise well formed, the
-        exception's ``data`` holds ``warnings`` and the ``dkim2`` assessment,
-        because DKIM2 verifiers may still be able to use the key.
+        by DKIM1 verifiers.
+
+        When the only problems are ones DKIM2 ignores (the h=, n=, s=, and t=
+        tags, or an mldsa44 key), the ``DKIMSyntaxError`` or
+        ``UnusableDKIMKey`` exception's ``data`` holds ``warnings`` and the
+        ``dkim2`` assessment, because DKIM2 verifiers may still be able to
+        use the key.
     """
     logger.debug("Parsing the DKIM key record")
     warnings: list[str] = []
@@ -529,6 +550,12 @@ def parse_dkim_record(
             "The record is missing the required p tag (RFC 6376 section 3.6.1)."
         )
 
+    # Syntax problems in tags that DKIM2 ignores (h=, n=, s=, and t=, per
+    # draft-ietf-dkim-dkim2-dns-03 section 4) make the record invalid for
+    # DKIM1 only, so they are collected instead of raised, and the key still
+    # gets its DKIM2 assessment
+    dkim1_syntax_problems: list[str] = []
+
     # RFC 6376 section 3.6.1: the h=, s=, and t= tags are colon-separated
     # lists with at least one item, and every item is a hyphenated-word
     # ("*" is also allowed in s=)
@@ -542,13 +569,20 @@ def parse_dkim_record(
                 item
             ) is not None:
                 continue
-            raise DKIMSyntaxError(
+            dkim1_syntax_problems.append(
                 f"The {name} tag contains "
                 f"{'an empty item' if item == '' else f'the invalid item {item!r}'}"
                 "; each item must be a word made of letters, digits, and "
                 "hyphens (RFC 6376 section 3.6.1)."
             )
         lists[name] = items
+
+    if "n" in raw_tags and _QP_SECTION_REGEX.fullmatch(raw_tags["n"]) is None:
+        dkim1_syntax_problems.append(
+            'The n tag is not valid quoted-printable text: each "=" must be '
+            "followed by two hexadecimal digits (RFC 6376 section 3.6.1 and "
+            "RFC 2045 section 6.7)."
+        )
 
     tags: DKIMTags = {}
     for name in order:
@@ -632,10 +666,24 @@ def parse_dkim_record(
             "The p tag is empty, which means this key has been revoked "
             "(RFC 6376 section 3.6.1)."
         )
+    # RFC 6376 section 2.10 makes the "=" padding at the end of base64 data
+    # optional, but strict base64 decoders require it, so the expected
+    # padding is restored before decoding and its absence is a warning
+    if _BASE64STRING_REGEX.fullmatch(key_data) is None:
+        raise DKIMSyntaxError("The p tag is not valid base64 (RFC 6376 section 2.10).")
+    unpadded = key_data.rstrip("=")
+    expected_padding = -len(unpadded) % 4
+    if len(key_data) - len(unpadded) != expected_padding:
+        warnings.append(
+            'The p tag\'s base64 data does not end with the standard "=" '
+            "padding. RFC 6376 section 2.10 allows this, but some verifiers "
+            "decode base64 strictly and may reject the key. Publish the key "
+            "with its padding."
+        )
     try:
-        key_bytes = base64.b64decode(key_data, validate=True)
+        key_bytes = base64.b64decode(unpadded + "=" * expected_padding, validate=True)
     except (binascii.Error, ValueError):
-        raise DKIMSyntaxError("The p tag is not valid base64 (RFC 6376 section 3.6.1).")
+        raise DKIMSyntaxError("The p tag is not valid base64 (RFC 6376 section 2.10).")
 
     key_size: int | None
     if key_type == "ed25519":
@@ -723,9 +771,14 @@ def parse_dkim_record(
         "warnings": dkim2_problems + dkim2_notes,
     }
 
+    # The record is usable enough to assess for DKIM2, so its DKIM2
+    # assessment and warnings travel with the error for check_dkim() to report
+    if len(dkim1_syntax_problems) > 0:
+        raise DKIMSyntaxError(
+            " ".join(dkim1_syntax_problems + dkim1_problems),
+            data={"dkim2": dkim2, "warnings": warnings},
+        )
     if len(dkim1_problems) > 0:
-        # The record is well formed, so its DKIM2 assessment and warnings
-        # travel with the error for check_dkim() to report
         raise UnusableDKIMKey(
             " ".join(dkim1_problems),
             data={"dkim2": dkim2, "warnings": warnings},

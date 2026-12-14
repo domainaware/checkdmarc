@@ -60,6 +60,8 @@ def _ed25519_key() -> str:
 
 
 RSA_2048 = _rsa_key(2048)
+# 32 bytes encode to 44 base64 characters ending in one "=" of padding
+ED_KEY = _ed25519_key()
 RSA_1024 = _rsa_key(1024)
 
 
@@ -222,6 +224,69 @@ class TestParseDKIMRecord(unittest.TestCase):
                 self.assertRaises(DKIMSyntaxError),
             ):
                 parse_dkim_record(record)
+
+    def testListSyntaxErrorsKeepDkim2(self):
+        """Malformed h=, s=, or t= lists make the record invalid for DKIM1,
+        but DKIM2 ignores those tags, so the DKIM2 assessment still runs"""
+        for record in (
+            f"v=DKIM1; t=; p={RSA_2048}",
+            f"v=DKIM1; h=sha256::sha1; p={RSA_2048}",
+            f"v=DKIM1; s=email:; p={RSA_2048}",
+        ):
+            with self.subTest(record=record[:30]):
+                with self.assertRaises(DKIMSyntaxError) as context:
+                    parse_dkim_record(record)
+                data = cast(Any, context.exception.data)
+                self.assertTrue(data["dkim2"]["usable"])
+
+    def testMalformedNotes(self):
+        """n= is RFC 2045 quoted-printable, so "=" must start a hex pair.
+        DKIM2 ignores n=, so the DKIM2 assessment still runs."""
+        for notes in ("bad=ZZ", "trailing=", "half=A", "=G1"):
+            with self.subTest(notes=notes):
+                with self.assertRaisesRegex(
+                    DKIMSyntaxError, "not valid quoted-printable"
+                ) as context:
+                    parse_dkim_record(f"v=DKIM1; n={notes}; k=ed25519; p={ED_KEY}")
+                data = cast(Any, context.exception.data)
+                self.assertTrue(data["dkim2"]["usable"])
+
+    def testValidNotes(self):
+        """Hex pairs, spaces, and lowercase hex (which RFC 2045 lets robust
+        decoders accept) are all fine"""
+        for notes in ("caf=C3=A9", "caf=c3=a9", "rotated in 2026", "x"):
+            with self.subTest(notes=notes):
+                result = parse_dkim_record(f"v=DKIM1; n={notes}; p={RSA_2048}")
+                self.assertEqual(result["tags"]["n"]["value"], notes)
+
+    def testUnpaddedBase64Accepted(self):
+        """RFC 6376 s2.10 makes base64 padding optional, so a key without it
+        is accepted, with a warning for strict decoders"""
+        unpadded = ED_KEY.rstrip("=")
+        self.assertNotEqual(unpadded, ED_KEY)  # 32 bytes need one "="
+        result = parse_dkim_record(f"v=DKIM1; k=ed25519; p={unpadded}")
+        self.assertEqual(result["key_type"], "ed25519")
+        self.assertEqual(result["key_size"], 256)
+        self.assertEqual(len(result["warnings"]), 1)
+        self.assertIn('standard "=" padding', result["warnings"][0])
+
+    def testPartialPaddingWarns(self):
+        """A key needing "==" but ending in one "=" still decodes"""
+        self.assertTrue(ED_KEY.endswith("="))
+        result = parse_dkim_record(f"v=DKIM1; k=ed25519; p={ED_KEY}=")
+        self.assertIn('standard "=" padding', result["warnings"][0])
+
+    def testPaddedBase64HasNoWarning(self):
+        result = parse_dkim_record(f"v=DKIM1; k=ed25519; p={ED_KEY}")
+        self.assertEqual(result["warnings"], [])
+
+    def testMalformedBase64(self):
+        for key in ("abc=de", "a", "abcde", "===", f"{ED_KEY}=="):
+            with (
+                self.subTest(key=key[:10]),
+                self.assertRaisesRegex(DKIMSyntaxError, "not valid base64"),
+            ):
+                parse_dkim_record(f"v=DKIM1; k=ed25519; p={key}")
 
     def testListItemsAccepted(self):
         result = parse_dkim_record(
@@ -473,6 +538,20 @@ class TestQueryDKIMRecord(unittest.TestCase):
         self.assertEqual(len(result["warnings"]), 1)
         self.assertIn("has both a TXT record and a CNAME", result["warnings"][0])
 
+    def testNoSecondCnameLookupWhenNotDelegated(self):
+        """The TXT/CNAME conflict probe only runs for a delegated selector,
+        so a plain selector costs one CNAME lookup, not two"""
+        fake = _FakeDNS({(TARGET, "TXT"): [f"p={RSA_2048}"]})
+        calls = []
+
+        def counting(name, record_type, **kwargs):
+            calls.append((name, record_type))
+            return fake(name, record_type, **kwargs)
+
+        with patch("checkdmarc.dkim.query_dns", new=counting):
+            query_dkim_record("example.com", "google")
+        self.assertEqual(calls.count((TARGET, "CNAME")), 1)
+
     def testCnameLookupFailureIgnored(self):
         """A failed CNAME lookup does not fail the check"""
         record = f"v=DKIM1; p={RSA_2048}"
@@ -699,6 +778,13 @@ class TestCheckDKIM(unittest.TestCase):
             result = cast(Any, check_dkim("example.com", ["google"])[0])
         self.assertFalse(result["valid"])
         self.assertEqual(len(result["warnings"]), 2)
+        self.assertTrue(result["dkim2"]["usable"])
+
+    def testDkim1SyntaxErrorKeepsDkim2(self):
+        with _patch_dns({(TARGET, "TXT"): [f"v=DKIM1; t=; p={RSA_2048}"]}):
+            result = cast(Any, check_dkim("example.com", ["google"])[0])
+        self.assertFalse(result["valid"])
+        self.assertIn("t tag contains an empty item", result["error"])
         self.assertTrue(result["dkim2"]["usable"])
 
     def testRevokedKeyHasNoDkim2(self):
