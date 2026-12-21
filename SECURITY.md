@@ -6,8 +6,8 @@ Only the latest release of checkdmarc receives security fixes. The latest
 release is the one marked "Latest" on the
 [GitHub releases page](https://github.com/domainaware/checkdmarc/releases) and
 the newest version on [PyPI](https://pypi.org/project/checkdmarc/). Fixes are
-not backported to earlier versions: a fix ships only in a new release, so
-upgrade to the latest release before reporting a problem.
+not backported to earlier versions, so check that a problem still happens in
+the latest release before reporting it.
 
 | Version                | Supported |
 | ---------------------- | --------- |
@@ -31,17 +31,16 @@ Report them privately through GitHub instead:
 In the details, please include:
 
 - the checkdmarc version you tested, which should be the latest release
-- the affected module or function, and the input that triggers the problem
-  (a domain name, DNS record, MTA-STS policy, BIMI certificate, or command-line
-  arguments)
+- the affected module or function
 - what happens, and what you expected to happen
 
-Keep the proof of concept minimal: the smallest input that shows the problem.
+For the proof of concept, give the smallest input that shows the problem: a
+domain name, DNS record, MTA-STS policy, BIMI certificate, or command-line
+arguments.
 
 ## What happens next
 
-Expect a reply acknowledging your report within one week. The maintainer will
-then review the report, confirm whether it is a vulnerability, and, if it is,
-work on a fix in a private fork linked to the advisory. The advisory is
-published together with the release that contains the fix. Every published
-advisory credits the reporter who filed it, unless they ask not to be credited.
+Expect a reply acknowledging your report within one week. If your report is
+confirmed as a vulnerability, its advisory is published together with the
+release that contains the fix, and the advisory credits you unless you ask not
+to be credited.
